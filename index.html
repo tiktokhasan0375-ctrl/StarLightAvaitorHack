@@ -11,8 +11,8 @@
     <!-- Firebase SDK -->  
     <script type="module">  
         import { initializeApp } from "https://www.gstatic.com/firebasejs/9.6.10/firebase-app.js";  
-        import { getDatabase, ref, onValue, set, get } from "https://www.gstatic.com/firebasejs/9.6.10/firebase-database.js";  
-        window.firebaseLib = { initializeApp, getDatabase, ref, onValue, set, get };  
+        import { getDatabase, ref, onValue, set, get, runTransaction } from "https://www.gstatic.com/firebasejs/9.6.10/firebase-database.js";  
+        window.firebaseLib = { initializeApp, getDatabase, ref, onValue, set, get, runTransaction };  
     </script>  
 
     <style>  
@@ -510,7 +510,7 @@
 
     <script type="module">  
         setTimeout(() => {  
-            const { initializeApp, getDatabase, ref, onValue, set, get } = window.firebaseLib;  
+            const { initializeApp, getDatabase, ref, onValue, set, get, runTransaction } = window.firebaseLib;  
     
             // FIREBASE CONFIG  
             const firebaseConfig = {  
@@ -541,95 +541,230 @@
             const modeDisplay = document.getElementById('mode-display');  
             const predDisplay = document.getElementById('predDisplay');  
     
-            let currentAdminMode = "Loss";   
-            let isUnlocked = false;  
-    
-            // --- UNLOCK LOGIC ---  
-            unlockBtn.addEventListener('click', async () => {  
-                const uid = uidInput.value.trim();  
-                if(!uid) {  
-                    showUnlockError("Enter UID First!");  
-                    return;  
-                }  
-                  
-                unlockBtn.innerText = "CHECKING...";  
-                unlockBtn.disabled = true;  
-                  
-                const userRef = ref(db, 'users/' + uid);  
-                try {  
-                    const snapshot = await get(userRef);  
-                    if (snapshot.exists()) {  
-                        if (snapshot.val().status === "approved") {  
-                            isUnlocked = true;  
-                            unlockBar.classList.add('hidden-unlock');  
-                            unlockBtn.disabled = false;  
-                            unlockBtn.innerText = "UNLOCK";  
-                            predDisplay.classList.add('active', 'reveal');  
-                            initHackSystem();  
-                        } else {  
-                            showUnlockError("Wait for Admin Approval!");  
-                        }  
-                    } else {  
-                        await set(userRef, { uid: uid, status: "pending", timestamp: Date.now() });  
-                        showUnlockError("Request Sent! Contact Admin.");  
-                    }  
-                } catch (e) {  
-                    showUnlockError("Connection Error!");  
-                }  
-            });  
-    
-            function showUnlockError(msg) {  
-                unlockMsg.innerText = msg;  
-                unlockMsg.classList.add('show');  
-                unlockBtn.disabled = false;  
-                unlockBtn.innerText = "UNLOCK";  
-                setTimeout(() => { unlockMsg.classList.remove('show'); }, 2500);  
-            }  
-    
-            // --- HACK SYSTEM LOGIC ---  
-            function initHackSystem() {  
-                const adminRef = ref(db, 'admin_panel');  
-                onValue(adminRef, (snap) => {  
-                    const data = snap.val();  
-                    if(data && data.mode) {  
-                        currentAdminMode = data.mode;  
-                        modeDisplay.innerText = currentAdminMode.toUpperCase();  
-                    }  
-                });  
-    
-                const marketRef = ref(db, 'market_sync');  
-                onValue(marketRef, (snap) => {  
-                    if (!isUnlocked) return;  
-                    const data = snap.val();  
-                    if(!data) return;  
-    
-                    if (data.status === "waiting") {  
-                        let finalPrediction = 0;  
-                        if (currentAdminMode === "win") {  
-                            finalPrediction = data.crashAt || "1.00";   
-                            hackVal.style.color = "#00ff88";  
-                            hackVal.style.textShadow = "0 0 20px #00ff88";  
-                        } else {  
-                            finalPrediction = (Math.random() * (15 - 10) + 10).toFixed(2);  
-                            hackVal.style.color = "#00ff88";   
-                            hackVal.style.textShadow = "0 0 20px #00ff88";  
-                        }  
-                        hackVal.innerText = parseFloat(finalPrediction).toFixed(2) + "x";  
-                        statusBox.innerText = "Dk Win";  
-                        statusBox.className = "status-badge status-waiting";  
-                        countdownEl.innerText = (data.timer || "--") + "s";  
-                    } else if (data.status === "flying") {  
-                        statusBox.innerText = "FLYING...";  
-                        statusBox.className = "status-badge status-running";  
-                        countdownEl.innerText = "ANALYZING";  
-                    } else if (data.status === "crashed") {  
-                        statusBox.innerText = "CRASHED";  
-                        hackVal.style.color = "#ff3e3e";  
-                        hackVal.style.textShadow = "0 0 20px #ff3e3e";  
-                    }  
-                });  
-            }  
-    
+            let currentAdminMode = "Loss";
+            let isUnlocked = false;
+            let currentUid = null;
+            let finalSignalPending = false;
+            let lastFallbackWaiting = false;
+            let userAccessUnsubscribe = null;
+            let hackListenersStarted = false;
+
+            function disableUidAccess(message) {
+                isUnlocked = false;
+                finalSignalPending = false;
+                predDisplay.classList.remove('active', 'reveal');
+                unlockBar.classList.remove('hidden-unlock');
+                if (message) showUnlockError(message);
+            }
+
+            // --- UNLOCK LOGIC ---
+            unlockBtn.addEventListener('click', async () => {
+                const uid = uidInput.value.trim();
+                if (!uid) {
+                    showUnlockError("Enter UID First!");
+                    return;
+                }
+
+                unlockBtn.innerText = "CHECKING...";
+                unlockBtn.disabled = true;
+                const userRef = ref(db, 'users/' + uid);
+                const blockRef = ref(db, 'uid_blocks/' + uid);
+                try {
+                    // Quota-expired UIDs remain blocked even after their user record is removed.
+                    const blockedSnapshot = await get(blockRef);
+                    if (blockedSnapshot.exists()) {
+                        showUnlockError("UID ACCESS EXPIRED! Contact Admin.");
+                        return;
+                    }
+
+                    const snapshot = await get(userRef);
+                    if (snapshot.exists()) {
+                        const user = snapshot.val() || {};
+                        if (user.status === "approved") {
+                            const access = user.signalAccess || {};
+                            if (access.active === false || (access.type === 'count' && Number(access.used || 0) >= Number(access.limit || 0))) {
+                                await set(blockRef, { reason: 'signal_limit_reached', blockedAt: Date.now() });
+                                await set(userRef, null);
+                                showUnlockError("SIGNAL LIMIT FINISHED! UID BLOCKED.");
+                                return;
+                            }
+                            currentUid = uid;
+                            isUnlocked = true;
+                            finalSignalPending = false;
+                            lastFallbackWaiting = false;
+                            unlockBar.classList.add('hidden-unlock');
+                            unlockBtn.disabled = false;
+                            unlockBtn.innerText = "UNLOCK";
+                            predDisplay.classList.add('active', 'reveal');
+                            watchUidAccess(userRef);
+                            initHackSystem();
+                        } else {
+                            showUnlockError("Wait for Admin Approval!");
+                        }
+                    } else {
+                        await set(userRef, { uid: uid, status: "pending", timestamp: Date.now() });
+                        showUnlockError("Request Sent! Contact Admin.");
+                    }
+                } catch (e) {
+                    console.error('UID unlock check failed:', e);
+                    showUnlockError("Connection Error!");
+                }
+            });
+
+            function watchUidAccess(userRef) {
+                if (userAccessUnsubscribe) userAccessUnsubscribe();
+                userAccessUnsubscribe = onValue(userRef, (snapshot) => {
+                    if (!snapshot.exists()) {
+                        if (!finalSignalPending) disableUidAccess("UID ACCESS REMOVED.");
+                        return;
+                    }
+                    const user = snapshot.val() || {};
+                    const access = user.signalAccess || {};
+                    const used = Number(access.used || 0);
+                    const limit = Number(access.limit || 0);
+                    const finalQuotaSignalAlreadyCounted = access.type === 'count' &&
+                        access.active === false && limit > 0 && used >= limit && !!access.lastSignalId;
+                    if (user.status !== 'approved' ||
+                        (access.type === 'count' && access.active === false && !finalSignalPending && !finalQuotaSignalAlreadyCounted)) {
+                        disableUidAccess("UID ACCESS EXPIRED.");
+                    }
+                });
+            }
+
+            function showUnlockError(msg) {
+                unlockMsg.innerText = msg;
+                unlockMsg.classList.add('show');
+                unlockBtn.disabled = false;
+                unlockBtn.innerText = "UNLOCK";
+                setTimeout(() => { unlockMsg.classList.remove('show'); }, 3000);
+            }
+
+            // Count one signal for each unique game round. The transaction prevents duplicate
+            // Firebase updates from consuming more than one signal for the same round.
+            async function consumeSignal(uid, signalId) {
+                const accessRef = ref(db, 'users/' + uid + '/signalAccess');
+                const result = await runTransaction(accessRef, (current) => {
+                    if (!current || current.type !== 'count') return current || { type: 'lifetime', active: true };
+                    const used = Number(current.used || 0);
+                    const limit = Number(current.limit || 0);
+                    if (current.lastSignalId === signalId) return current;
+                    if (current.active === false || limit < 1 || used >= limit) {
+                        return { ...current, active: false, used, exhaustedAt: current.exhaustedAt || Date.now() };
+                    }
+                    const nextUsed = used + 1;
+                    return {
+                        ...current,
+                        used: nextUsed,
+                        active: nextUsed < limit,
+                        lastSignalId: signalId,
+                        exhaustedAt: nextUsed >= limit ? Date.now() : null
+                    };
+                }, { applyLocally: false });
+
+                const access = result.snapshot.val() || {};
+                if (access.type !== 'count') return { allowed: true, exhausted: false };
+                const used = Number(access.used || 0);
+                const limit = Number(access.limit || 0);
+                const sameRound = access.lastSignalId === signalId;
+                return {
+                    allowed: sameRound && used > 0 && used <= limit,
+                    exhausted: sameRound && limit > 0 && used >= limit,
+                    used,
+                    limit
+                };
+            }
+
+            async function permanentlyBlockExpiredUid(uid) {
+                const userRef = ref(db, 'users/' + uid);
+                await set(ref(db, 'uid_blocks/' + uid), {
+                    reason: 'signal_limit_reached',
+                    blockedAt: Date.now()
+                });
+                await set(userRef, null);
+                disableUidAccess("SIGNAL LIMIT FINISHED. UID REMOVED.");
+            }
+
+            // --- HACK SYSTEM LOGIC ---
+            function initHackSystem() {
+                if (hackListenersStarted) return;
+                hackListenersStarted = true;
+                const adminRef = ref(db, 'admin_panel');
+                onValue(adminRef, (snap) => {
+                    const data = snap.val();
+                    if (data && data.mode) {
+                        currentAdminMode = data.mode;
+                        modeDisplay.innerText = currentAdminMode.toUpperCase();
+                    }
+                });
+
+                const marketRef = ref(db, 'market_sync');
+                onValue(marketRef, async (snap) => {
+                    if (!isUnlocked || !currentUid) return;
+                    const data = snap.val();
+                    if (!data) return;
+
+                    if (data.status === "waiting") {
+                        // Prefer the market's actual period/round identifier. If none exists,
+                        // count only the transition into waiting for this page session.
+                        let signalId = data.period || data.roundId || data.issueNumber || data.round || data.timestamp || data.createdAt || data.startTime || data.id;
+                        if (signalId === undefined || signalId === null || signalId === '') {
+                            if (lastFallbackWaiting) return;
+                            lastFallbackWaiting = true;
+                            signalId = 'waiting-' + Date.now();
+                        } else {
+                            signalId = String(signalId);
+                            lastFallbackWaiting = true;
+                        }
+
+                        let quota;
+                        try {
+                            quota = await consumeSignal(currentUid, String(signalId));
+                        } catch (error) {
+                            console.error('Signal quota update failed:', error);
+                            return;
+                        }
+                        if (!isUnlocked || !quota.allowed) {
+                            if (!quota.allowed) await permanentlyBlockExpiredUid(currentUid);
+                            return;
+                        }
+
+                        let finalPrediction = 0;
+                        if (currentAdminMode === "win") {
+                            finalPrediction = data.crashAt || "1.00";
+                            hackVal.style.color = "#00ff88";
+                            hackVal.style.textShadow = "0 0 20px #00ff88";
+                        } else {
+                            finalPrediction = (Math.random() * (15 - 10) + 10).toFixed(2);
+                            hackVal.style.color = "#00ff88";
+                            hackVal.style.textShadow = "0 0 20px #00ff88";
+                        }
+                        hackVal.innerText = parseFloat(finalPrediction).toFixed(2) + "x";
+                        statusBox.innerText = "Dk Win";
+                        statusBox.className = "status-badge status-waiting";
+                        countdownEl.innerText = (data.timer || "--") + "s";
+
+                        if (quota.exhausted && !finalSignalPending) {
+                            finalSignalPending = true;
+                            // Let the final allowed signal appear, then revoke and permanently block the UID.
+                            setTimeout(() => {
+                                permanentlyBlockExpiredUid(currentUid).catch(error => console.error('UID expiry cleanup failed:', error));
+                            }, 1600);
+                        }
+                    } else {
+                        lastFallbackWaiting = false;
+                        if (data.status === "flying") {
+                            statusBox.innerText = "FLYING...";
+                            statusBox.className = "status-badge status-running";
+                            countdownEl.innerText = "ANALYZING";
+                        } else if (data.status === "crashed") {
+                            statusBox.innerText = "CRASHED";
+                            hackVal.style.color = "#ff3e3e";
+                            hackVal.style.textShadow = "0 0 20px #ff3e3e";
+                        }
+                    }
+                });
+            }
+
             // --- UI UTILS ---  
             setInterval(() => {  
                 document.getElementById("statPing").innerText = (10 + Math.floor(Math.random() * 15)) + "MS";  
